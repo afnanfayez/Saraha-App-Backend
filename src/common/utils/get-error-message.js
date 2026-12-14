@@ -9,15 +9,15 @@ export const keys = Object.freeze({
 
 const messages = Object.freeze({
   [keys.INVALID_EMAIL]: Object.freeze({
-    [langEnum.AR]: 'إيميل غير صالح',
+    [langEnum.AR]: 'البريد الإلكتروني غير صالح',
     [langEnum.EN]: 'Invalid email'
   }),
   [keys.SHORT_PASSWORD]: Object.freeze({
-    [langEnum.AR]: 'كلمة السر قصيرة جدا',
+    [langEnum.AR]: 'كلمة المرور قصيرة جدًا',
     [langEnum.EN]: 'Password is too short'
   }),
   [keys.INVALID_TYPE]: Object.freeze({
-    [langEnum.AR]: 'نوع بيانات غير صالح',
+    [langEnum.AR]: 'نوع البيانات غير صالح',
     [langEnum.EN]: 'Invalid data type'
   }),
   [keys.INVALID_OBJECT_ID]: Object.freeze({
