@@ -1,7 +1,9 @@
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { OAuth2Client } from 'google-auth-library'
 import userRepo from '../../database/repo/user.repo.js'
 import { providerEnum } from '../../common/enums/provider.enum.js'
 import {
+  applicationException,
   conflictException,
   notFoundException,
   unauthorizedException,
@@ -11,7 +13,9 @@ import { logoutActionEnum } from '../../common/enums/logout-action.enum.js'
 import { otpSubjectEnum } from '../../common/enums/otp-subject.enum.js'
 import {
   set,
+  setIfNotExists,
   get,
+  getDel,
   del,
   ttl as getCacheTtl,
   exists,
@@ -22,13 +26,11 @@ import {
   getOtpTrailsCacheKey,
   getWrongOtpTrailsCacheKey,
   getUserBlockCacheKey,
+  getPasswordResetAuthorizationCacheKey,
   getRevokedTokenCacheKey,
   getRevokedTokenCachePrefix
 } from '../../common/services/cache.service.js'
-import {
-  emailEventEmitter,
-  emailEventEnum
-} from '../../common/events/email.event.js'
+import { emailDelivery } from '../../common/events/email.event.js'
 import {
   createLoginTokens,
   encryption,
@@ -37,12 +39,14 @@ import {
 } from '../../common/security/index.js'
 import {
   ACCESS_EXPIRATION,
+  ENC_KEY,
   GOOGLE_CLIENT_ID,
   MAX_TRIALS
 } from '../../config/config.service.js'
 
 const googleClient = new OAuth2Client()
 const OTP_TTL_SECONDS = 300
+const PASSWORD_RESET_AUTH_TTL_SECONDS = 600
 const ATTEMPT_TTL_SECONDS = 900
 const maxTrials = Number(MAX_TRIALS) > 0 ? Number(MAX_TRIALS) : 5
 
@@ -59,13 +63,37 @@ const otpEmailContent = Object.freeze({
   }
 })
 
+const otpDigest = ({ otp, userId, subject }) => createHmac(
+  'sha256',
+  Buffer.from(ENC_KEY, 'hex')
+).update(String(userId) + ':' + subject + ':' + otp).digest('hex')
+
+const resetTokenDigest = (token) =>
+  createHash('sha256').update(token).digest('hex')
+
+const safeDigestEqual = (stored, candidate) => {
+  if (
+    typeof stored !== 'string' ||
+    typeof candidate !== 'string' ||
+    !/^[a-f0-9]{64}$/i.test(stored) ||
+    !/^[a-f0-9]{64}$/i.test(candidate)
+  ) {
+    return false
+  }
+
+  return timingSafeEqual(Buffer.from(stored, 'hex'), Buffer.from(candidate, 'hex'))
+}
+
+const credentialsChangedAt = () =>
+  new Date((Math.floor(Date.now() / 1000) + 1) * 1000)
+
 export const checkIfUserBlocked = async (userId, subject) => {
   const key = getUserBlockCacheKey(userId, subject)
 
   if (await exists({ key })) {
     const remainingSeconds = await getCacheTtl({ key })
     const waitMinutes = Math.max(1, Math.ceil(remainingSeconds / 60))
-    tooManyRequestsException(`Too many attempts. Try again in ${waitMinutes} minutes`)
+    tooManyRequestsException('Too many attempts. Try again in ' + waitMinutes + ' minutes')
   }
 }
 
@@ -112,24 +140,50 @@ const clearOtpAttemptState = async (userId, subject) => {
   ])
 }
 
-const getConfirmedUserByEmail = async (email) => {
+const findResettableUser = async (email) => {
   const user = await userRepo.findOne({ filter: { email } })
 
-  if (!user) notFoundException('User not found')
-  if (!user.confirmEmail) unauthorizedException('Please confirm your email first')
+  if (
+    !user ||
+    !user.confirmEmail ||
+    user.provider !== providerEnum.system ||
+    !user.password
+  ) {
+    return null
+  }
 
   return user
 }
 
-const verifyOtp = async ({ user, otp, subject }) => {
+const getConfirmedSystemUser = async (email) => {
+  const user = await findResettableUser(email)
+  if (!user) unauthorizedException('Invalid or expired password reset request')
+  return user
+}
+
+const compareOtp = (storedDigest, { otp, user, subject }) =>
+  safeDigestEqual(storedDigest, otpDigest({
+    otp,
+    userId: user.id,
+    subject
+  }))
+
+const verifyOtp = async ({ user, otp, subject, consume = false }) => {
   await checkIfUserBlocked(user.id, subject)
 
   const key = getOtpCacheKey(user.id, subject)
-  const cachedOtp = await get({ key })
+  const cachedDigest = await get({ key })
 
-  if (cachedOtp === null || String(cachedOtp) !== String(otp)) {
+  if (!compareOtp(cachedDigest, { otp, user, subject })) {
     await recordWrongOtpAttempt(user.id, subject)
     unauthorizedException('Invalid or expired OTP')
+  }
+
+  if (consume) {
+    const consumedDigest = await getDel({ key })
+    if (!compareOtp(consumedDigest, { otp, user, subject })) {
+      unauthorizedException('Invalid or expired OTP')
+    }
   }
 
   return key
@@ -145,36 +199,63 @@ export const createAndSendOTP = async ({
   await checkIfUserBlocked(user.id, subject)
   await recordSendAttempt(user.id, subject)
 
-  const otp = Math.trunc(Math.random() * 10000).toString().padStart(4, '0')
+  const otp = String(randomInt(0, 10000)).padStart(4, '0')
   const content = otpEmailContent[subject] ?? {}
+  const key = getOtpCacheKey(user.id, subject)
+  const digest = otpDigest({ otp, userId: user.id, subject })
 
   await set({
-    key: getOtpCacheKey(user.id, subject),
-    value: otp,
+    key,
+    value: digest,
     ttl: OTP_TTL_SECONDS
   })
-  emailEventEmitter.emit(emailEventEnum.OTP, {
-    email: user.email,
-    otp,
-    subject: emailSubject ?? content.subject,
-    title: title ?? content.title,
-    message: message ?? content.message,
-    expiresIn: '5 minutes'
-  })
+  if (subject === otpSubjectEnum.FORGOT_PASSWORD) {
+    await del({ key: getPasswordResetAuthorizationCacheKey(user.id) })
+  }
+
+  try {
+    await emailDelivery.sendOtp({
+      email: user.email,
+      otp,
+      subject: emailSubject ?? content.subject,
+      title: title ?? content.title,
+      message: message ?? content.message,
+      expiresIn: '5 minutes'
+    })
+  } catch {
+    const currentDigest = await get({ key })
+    if (safeDigestEqual(currentDigest, digest)) {
+      const removedDigest = await getDel({ key })
+      if (!safeDigestEqual(removedDigest, digest)) {
+        applicationException({
+          message: 'Unable to send OTP email',
+          cause: 502
+        })
+      }
+    }
+    applicationException({
+      message: 'Unable to send OTP email',
+      cause: 502
+    })
+  }
 }
 
 export const signup = async (data) => {
-  const checkUser = await userRepo.findOne({ filter: { email: data.email } })
-
-  if (checkUser) {
-    conflictException('User already exists')
-  }
+  const existingUser = await userRepo.findOne({ filter: { email: data.email } })
+  if (existingUser) conflictException('User already exists')
 
   const { confirmPassword, ...userData } = data
   userData.password = await myHash({ plainText: data.password })
   userData.phone = encryption(data.phone)
 
-  const user = await userRepo.create({ data: userData })
+  let user
+  try {
+    user = await userRepo.create({ data: userData })
+  } catch (error) {
+    if (error?.code === 11000) conflictException('User already exists')
+    throw error
+  }
+
   await createAndSendOTP({
     user,
     subject: otpSubjectEnum.SIGNUP
@@ -186,10 +267,17 @@ export const signup = async (data) => {
 export const login = async (data) => {
   const user = await userRepo.findOne({
     filter: { email: data.email },
-    projection: { email: 1, password: 1, role: 1, confirmEmail: 1 }
+    projection: {
+      email: 1,
+      password: 1,
+      role: 1,
+      confirmEmail: 1,
+      provider: 1,
+      changeCredentialsAt: 1
+    }
   })
 
-  if (!user?.password) {
+  if (!user?.password || user.provider !== providerEnum.system) {
     notFoundException('User not found')
   }
 
@@ -198,9 +286,7 @@ export const login = async (data) => {
     cipherText: user.password
   })
 
-  if (!match) {
-    notFoundException('User not found')
-  }
+  if (!match) notFoundException('User not found')
 
   if (!user.confirmEmail) {
     await createAndSendOTP({
@@ -213,30 +299,31 @@ export const login = async (data) => {
   return createLoginTokens(user)
 }
 
-export const rotateToken = async (user, decoded) => {
-  const currentTime = Date.now()
-  const accessExpiresAt = (decoded.iat + ACCESS_EXPIRATION) * 1000
-
-  if (currentTime < accessExpiresAt) {
-    conflictException('Access token still valid')
-  }
-
-  const tokens = createLoginTokens(user)
-  await revokeToken(decoded)
-
-  return tokens
-}
-
 const revokeToken = async ({ sub, jti, exp }) => {
   const ttl = exp - Math.floor(Date.now() / 1000)
 
-  if (ttl > 0) {
-    await set({
-      key: getRevokedTokenCacheKey({ userId: sub, jti }),
-      value: true,
-      ttl
-    })
+  if (ttl <= 0) unauthorizedException('Invalid or expired token')
+
+  const result = await setIfNotExists({
+    key: getRevokedTokenCacheKey({ userId: sub, jti }),
+    value: true,
+    ttl
+  })
+
+  if (result !== 'OK') unauthorizedException('Token revoked')
+}
+
+export const rotateToken = async (user, decoded) => {
+  if (!Number.isInteger(decoded?.iat) || !Number.isInteger(decoded?.exp)) {
+    unauthorizedException('Invalid token')
   }
+
+  const accessExpiresAt = (decoded.iat + ACCESS_EXPIRATION) * 1000
+  if (Date.now() < accessExpiresAt) conflictException('Access token still valid')
+
+  const tokens = createLoginTokens(user)
+  await revokeToken(decoded)
+  return tokens
 }
 
 export const logout = async ({
@@ -245,11 +332,9 @@ export const logout = async ({
   action = logoutActionEnum.DEVICE
 }) => {
   if (action === logoutActionEnum.ALL) {
-    const logoutCutoff = new Date((Math.floor(Date.now() / 1000) + 1) * 1000)
-
     await userRepo.findByIdAndUpdate({
       id: user.id,
-      update: { $set: { changeCredentialsAt: logoutCutoff } }
+      update: { $set: { changeCredentialsAt: credentialsChangedAt() } }
     })
     await deleteByPrefix({ prefix: getRevokedTokenCachePrefix(user.id) })
     return
@@ -260,45 +345,56 @@ export const logout = async ({
 
 export const confirmEmail = async ({ email, otp }) => {
   const user = await userRepo.findOne({ filter: { email } })
+  if (!user) notFoundException('User not found')
+  if (user.confirmEmail) conflictException('Email is already confirmed')
 
-  if (!user) {
-    notFoundException('User not found')
-  }
-
-  await verifyOtp({ user, otp, subject: otpSubjectEnum.SIGNUP })
+  await verifyOtp({
+    user,
+    otp,
+    subject: otpSubjectEnum.SIGNUP,
+    consume: true
+  })
 
   await userRepo.findByIdAndUpdate({
     id: user.id,
     update: { $set: { confirmEmail: new Date() } }
   })
-  await del({ key: getOtpCacheKey(user.id, otpSubjectEnum.SIGNUP) })
   await clearOtpAttemptState(user.id, otpSubjectEnum.SIGNUP)
 }
 
-export const resendOtp = async ({ email, subject }) => {
+export const sendOtp = async ({ email }) => {
   const user = await userRepo.findOne({ filter: { email } })
 
-  if (!user) notFoundException('User not found')
-  await checkIfUserBlocked(user.id, subject)
+  if (
+    !user ||
+    user.provider !== providerEnum.system ||
+    user.confirmEmail
+  ) return
 
-  if (subject === otpSubjectEnum.SIGNUP && user.confirmEmail) {
-    conflictException('Email is already confirmed')
-  }
+  await createAndSendOTP({
+    user,
+    subject: otpSubjectEnum.SIGNUP
+  })
+}
 
-  if (subject === otpSubjectEnum.FORGOT_PASSWORD && !user.confirmEmail) {
-    unauthorizedException('Please confirm your email first')
-  }
+export const resendOtp = async ({ email, subject = otpSubjectEnum.SIGNUP }) => {
+  const user = await userRepo.findOne({ filter: { email } })
 
-  const otpKey = getOtpCacheKey(user.id, subject)
-  if ((await get({ key: otpKey })) !== null) {
-    conflictException('OTP is still valid')
+  // Keep resend responses uniform for unknown and ineligible accounts.
+  if (!user) return
+  if (subject === otpSubjectEnum.SIGNUP) {
+    if (user.provider !== providerEnum.system || user.confirmEmail) return
+  } else if (subject === otpSubjectEnum.FORGOT_PASSWORD) {
+    if (!user.confirmEmail || user.provider !== providerEnum.system || !user.password) return
   }
 
   await createAndSendOTP({ user, subject })
 }
 
 export const forgotPassword = async ({ email }) => {
-  const user = await getConfirmedUserByEmail(email)
+  const user = await findResettableUser(email)
+  if (!user) return
+
   await createAndSendOTP({
     user,
     subject: otpSubjectEnum.FORGOT_PASSWORD
@@ -306,52 +402,76 @@ export const forgotPassword = async ({ email }) => {
 }
 
 export const verifyForgetPasswordOtp = async ({ email, otp }) => {
-  const user = await getConfirmedUserByEmail(email)
-  const key = await verifyOtp({
-    user,
-    otp,
-    subject: otpSubjectEnum.FORGOT_PASSWORD
-  })
-
-  await expire({ key, seconds: OTP_TTL_SECONDS })
-  await clearOtpAttemptState(user.id, otpSubjectEnum.FORGOT_PASSWORD)
-}
-
-export const resetPassword = async ({ email, otp, password }) => {
-  const user = await getConfirmedUserByEmail(email)
+  const user = await getConfirmedSystemUser(email)
   await verifyOtp({
     user,
     otp,
-    subject: otpSubjectEnum.FORGOT_PASSWORD
+    subject: otpSubjectEnum.FORGOT_PASSWORD,
+    consume: true
   })
-  const hashedPassword = await myHash({ plainText: password })
 
-  await userRepo.findByIdAndUpdate({
+  const resetToken = randomBytes(32).toString('hex')
+  await set({
+    key: getPasswordResetAuthorizationCacheKey(user.id),
+    value: resetTokenDigest(resetToken),
+    ttl: PASSWORD_RESET_AUTH_TTL_SECONDS
+  })
+  await clearOtpAttemptState(user.id, otpSubjectEnum.FORGOT_PASSWORD)
+
+  return {
+    resetToken,
+    expiresIn: PASSWORD_RESET_AUTH_TTL_SECONDS
+  }
+}
+
+export const resetPassword = async ({ email, resetToken, password }) => {
+  const user = await getConfirmedSystemUser(email)
+  const key = getPasswordResetAuthorizationCacheKey(user.id)
+  const expectedDigest = resetTokenDigest(resetToken)
+  const cachedDigest = await get({ key })
+
+  if (!safeDigestEqual(cachedDigest, expectedDigest)) {
+    unauthorizedException('Invalid or expired password reset authorization')
+  }
+
+  const consumedDigest = await getDel({ key })
+  if (!safeDigestEqual(consumedDigest, expectedDigest)) {
+    unauthorizedException('Invalid or expired password reset authorization')
+  }
+
+  const hashedPassword = await myHash({ plainText: password })
+  const updatedUser = await userRepo.findByIdAndUpdate({
     id: user.id,
     update: {
       $set: {
         password: hashedPassword,
-        changeCredentialsAt: new Date()
+        changeCredentialsAt: credentialsChangedAt()
       }
     }
   })
+
+  if (!updatedUser) notFoundException('User not found')
   await del({ key: getOtpCacheKey(user.id, otpSubjectEnum.FORGOT_PASSWORD) })
   await clearOtpAttemptState(user.id, otpSubjectEnum.FORGOT_PASSWORD)
 }
 
 export const verifyGoogleAccount = async (idToken) => {
-  let ticket
+  if (!Array.isArray(GOOGLE_CLIENT_ID) || GOOGLE_CLIENT_ID.length === 0) {
+    applicationException({
+      message: 'Google authentication is not configured',
+      cause: 503
+    })
+  }
 
   try {
-    ticket = await googleClient.verifyIdToken({
+    const ticket = await googleClient.verifyIdToken({
       idToken,
       audience: GOOGLE_CLIENT_ID
     })
+    return ticket.getPayload()
   } catch {
     unauthorizedException('Invalid Google token')
   }
-
-  return ticket.getPayload()
 }
 
 export const loginWithGmail = async (data) => {
@@ -360,32 +480,51 @@ export const loginWithGmail = async (data) => {
     email,
     email_verified: emailVerified,
     name,
-    picture
+    picture,
+    sub
   } = payload ?? {}
 
-  if (!email || emailVerified !== true) {
-    unauthorizedException('Email not verified')
+  if (!sub || !email || emailVerified !== true) unauthorizedException('Email not verified')
+
+  const normalizedEmail = email.toLowerCase()
+  let user = await userRepo.findOne({ filter: { email: normalizedEmail } })
+
+  if (user && user.provider !== providerEnum.google) {
+    conflictException('An account already exists for this email')
   }
 
   let status = 200
-  let user = await userRepo.findOne({ filter: { email } })
-
   if (!user) {
-    const [firstName, ...lastNameParts] = String(name ?? email).trim().split(/\s+/)
-    const lastName = lastNameParts.join(' ') || firstName
+    const nameParts = String(name ?? '').trim().split(/\s+/).filter(Boolean)
+    let firstName = nameParts.shift() || 'Google'
+    let lastName = nameParts.join(' ') || undefined
 
-    user = await userRepo.create({
-      data: {
-        email,
-        firstName,
-        lastName,
-        image: picture,
-        provider: providerEnum.google
+    if (firstName.length < 2) firstName = 'Google'
+    firstName = firstName.slice(0, 50)
+    if (lastName?.length < 2) lastName = undefined
+    if (lastName) lastName = lastName.slice(0, 50)
+
+    try {
+      user = await userRepo.create({
+        data: {
+          email: normalizedEmail,
+          firstName,
+          lastName,
+          image: picture,
+          provider: providerEnum.google
+        }
+      })
+      status = 201
+    } catch (error) {
+      if (error?.code === 11000) {
+        conflictException('An account already exists for this email')
       }
-    })
-    status = 201
+      throw error
+    }
   }
 
-  const tokens = createLoginTokens(user)
-  return { tokens, status }
+  return {
+    tokens: createLoginTokens(user),
+    status
+  }
 }

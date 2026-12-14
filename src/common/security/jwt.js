@@ -58,13 +58,27 @@ export const verifyToken = async ({
   tokenType = tokenTypeEnum.access
 }) => {
   const decoded = jwt.decode(token)
+  if (!decoded || typeof decoded !== 'object') {
+    unauthorizedException('Invalid or expired token')
+  }
+
   const audience = Array.isArray(decoded?.aud) ? decoded.aud[0] : decoded?.aud
   const role = Number(audience)
   const secret = getSecret(tokenType, role)
 
-  const verifiedPayload = jwt.verify(token, secret)
+  let verifiedPayload
+  try {
+    verifiedPayload = jwt.verify(token, secret)
+  } catch {
+    unauthorizedException('Invalid or expired token')
+  }
 
-  if (!verifiedPayload.sub || !verifiedPayload.jti || !verifiedPayload.exp) {
+  if (
+    !verifiedPayload.sub ||
+    !verifiedPayload.jti ||
+    !Number.isInteger(verifiedPayload.iat) ||
+    !Number.isInteger(verifiedPayload.exp)
+  ) {
     unauthorizedException('Invalid token')
   }
 
@@ -100,9 +114,14 @@ export const verifyToken = async ({
 
 export const createLoginTokens = (user) => {
   const jti = randomUUID()
+  const currentTime = Math.floor(Date.now() / 1000)
+  const credentialChangeTime = user.changeCredentialsAt
+    ? Math.floor(new Date(user.changeCredentialsAt).getTime() / 1000)
+    : 0
+  const issuedAt = Math.max(currentTime, credentialChangeTime)
 
   const accessToken = createToken({
-    payload: {},
+    payload: { iat: issuedAt },
     secret: getSecret(tokenTypeEnum.access, user.role),
     options: {
       subject: user.id,
@@ -113,7 +132,7 @@ export const createLoginTokens = (user) => {
   })
 
   const refreshToken = createToken({
-    payload: {},
+    payload: { iat: issuedAt },
     secret: getSecret(tokenTypeEnum.refresh, user.role),
     options: {
       subject: user.id,

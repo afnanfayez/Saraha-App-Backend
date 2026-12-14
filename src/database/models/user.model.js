@@ -14,7 +14,7 @@ const userSchema = new mongoose.Schema(
     },
     lastName: {
       type: String,
-      required: true,
+      required: false,
       trim: true,
       minLength: 2,
       maxLength: 50
@@ -23,8 +23,9 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      minLength: 2,
-      maxLength: 50,
+      lowercase: true,
+      minLength: 3,
+      maxLength: 254,
       unique: true
     },
     password: {
@@ -72,11 +73,12 @@ const userSchema = new mongoose.Schema(
 
 userSchema.virtual('username')
   .set(function (value) {
-    const [firstName, lastName] = value.split(' ')
-    this.set({ firstName, lastName })
+    const [firstName, ...lastNameParts] = String(value).trim().split(/\s+/)
+    const lastName = lastNameParts.join(' ')
+    this.set({ firstName, lastName: lastName || undefined })
   })
   .get(function () {
-    return this.firstName + ' ' + this.lastName
+    return [this.firstName, this.lastName].filter(Boolean).join(' ')
   })
 
 export const userModel = mongoose.model('User', userSchema)

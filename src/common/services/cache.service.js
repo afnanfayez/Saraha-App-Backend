@@ -6,6 +6,9 @@ const getKey = (key) => `${keyPrefix}${key}`
 export const getOtpCacheKey = (userId, subject) =>
   `user:${userId}:otp:${subject}`
 
+export const getPasswordResetAuthorizationCacheKey = (userId) =>
+  `user:${userId}:password-reset-authorization`
+
 export const getOtpTrailsCacheKey = (userId, subject) =>
   `user:${userId}:otp-trails:${subject}`
 
@@ -32,6 +35,13 @@ export const set = async ({ key, value, ttl }) => {
   return await redisClient.set(getKey(key), cacheValue)
 }
 
+export const setIfNotExists = async ({ key, value, ttl }) => {
+  const cacheValue = typeof value === 'string' ? value : JSON.stringify(value)
+  const options = { NX: true }
+  if (Number(ttl) > 0) options.EX = Number(ttl)
+  return await redisClient.set(getKey(key), cacheValue, options)
+}
+
 export const get = async ({ key }) => {
   const cacheValue = await redisClient.get(getKey(key))
 
@@ -44,6 +54,10 @@ export const get = async ({ key }) => {
   } catch {
     return cacheValue
   }
+}
+
+export const getDel = async ({ key }) => {
+  return await redisClient.getDel(getKey(key))
 }
 
 export const ttl = async ({ key }) => {
@@ -62,18 +76,23 @@ export const del = async ({ key }) => {
   return await redisClient.del(getKey(key))
 }
 
-export const keys = async ({ pattern = '*' } = {}) => {
-  return await redisClient.keys(`${keyPrefix}${pattern}`)
-}
-
 export const deleteByPrefix = async ({ prefix }) => {
-  const matchedKeys = await keys({ pattern: `${prefix}*` })
+  let deleted = 0
+  let batch = []
 
-  if (matchedKeys.length === 0) {
-    return 0
+  for await (const key of redisClient.scanIterator({
+    MATCH: `${keyPrefix}${prefix}*`,
+    COUNT: 100
+  })) {
+    batch.push(key)
+    if (batch.length === 100) {
+      deleted += await redisClient.del(batch)
+      batch = []
+    }
   }
 
-  return await redisClient.del(matchedKeys)
+  if (batch.length > 0) deleted += await redisClient.del(batch)
+  return deleted
 }
 
 export const increment = async ({ key }) => {

@@ -6,6 +6,7 @@ import {
   loginWithGmail,
   logout,
   confirmEmail,
+  sendOtp,
   resendOtp,
   forgotPassword,
   verifyForgetPasswordOtp,
@@ -16,10 +17,12 @@ import {
   signupSchema,
   logoutSchema,
   confirmEmailSchema,
+  sendOtpSchema,
   resendOtpSchema,
   forgotPasswordSchema,
   verifyForgetPasswordOtpSchema,
-  resetPasswordSchema
+  resetPasswordSchema,
+  googleLoginSchema
 } from './auth.validation.js'
 import { successResponse } from '../../common/utils/response.js'
 import { auth } from '../../common/middleware/authentication.js'
@@ -35,7 +38,10 @@ authController.post('/signup', validation(signupSchema), async (req, res) => {
     res,
     status: 201,
     message: 'User created successfully',
-    data: user
+    data: {
+      userId: user.id,
+      email: user.email
+    }
   })
 })
 
@@ -52,12 +58,21 @@ authController.post(
   }
 )
 
+authController.post('/send-otp', validation(sendOtpSchema), async (req, res) => {
+  await sendOtp(req.validated.body)
+
+  return successResponse({
+    res,
+    message: 'OTP sent successfully'
+  })
+})
+
 authController.post('/resend-otp', validation(resendOtpSchema), async (req, res) => {
   await resendOtp(req.validated.body)
 
   return successResponse({
     res,
-    message: 'OTP sent successfully'
+    message: 'If the account is eligible, a new OTP has been sent'
   })
 })
 
@@ -78,11 +93,12 @@ authController.post(
   '/verify-forget-password-otp',
   validation(verifyForgetPasswordOtpSchema),
   async (req, res) => {
-    await verifyForgetPasswordOtp(req.validated.body)
+    const authorization = await verifyForgetPasswordOtp(req.validated.body)
 
     return successResponse({
       res,
-      message: 'OTP verified successfully'
+      message: 'OTP verified successfully',
+      data: authorization
     })
   }
 )
@@ -110,16 +126,20 @@ authController.post('/login', validation(loginSchema), async (req, res) => {
   })
 })
 
-authController.post('/login-with-gmail', async (req, res) => {
-  const { tokens, status } = await loginWithGmail(req.body)
+authController.post(
+  '/login-with-gmail',
+  validation(googleLoginSchema),
+  async (req, res) => {
+    const { tokens, status } = await loginWithGmail(req.validated.body)
 
-  return successResponse({
-    res,
-    status,
-    message: status === 201 ? 'User created successfully' : 'User logged in',
-    data: tokens
-  })
-})
+    return successResponse({
+      res,
+      status,
+      message: status === 201 ? 'User created successfully' : 'User logged in',
+      data: tokens
+    })
+  }
+)
 
 authController.post(
   '/rotate-token',

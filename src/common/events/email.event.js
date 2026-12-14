@@ -1,15 +1,15 @@
-import { EventEmitter } from 'node:events'
 import { sendMail } from '../services/mail.service.js'
 import { emailTemplate } from '../templates/email.template.js'
 
-export const emailEventEnum = Object.freeze({
-  OTP: 'otp'
-})
-
-export const emailEventEmitter = new EventEmitter()
-
-const sendOtpEmail = ({ email, otp, subject, title, message, expiresIn }) => {
-  sendMail({
+export const sendOtpEmail = async ({
+  email,
+  otp,
+  subject,
+  title,
+  message,
+  expiresIn
+}) => {
+  const delivery = await sendMail({
     receivers: { to: email },
     subject: subject ?? 'Confirm your email',
     html: emailTemplate({
@@ -18,9 +18,16 @@ const sendOtpEmail = ({ email, otp, subject, title, message, expiresIn }) => {
       otp,
       expiresIn: expiresIn ?? '5 minutes'
     })
-  }).catch(() => {
-    console.error('OTP email could not be sent')
   })
+
+  const accepted = delivery.accepted?.some((address) =>
+    String(address).toLowerCase() === email.toLowerCase()
+  )
+  if (!accepted) throw new Error('OTP email was not accepted by the mail server')
+
+  return delivery
 }
 
-emailEventEmitter.on(emailEventEnum.OTP, sendOtpEmail)
+export const emailDelivery = {
+  sendOtp: sendOtpEmail
+}
