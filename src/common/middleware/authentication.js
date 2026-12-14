@@ -37,6 +37,10 @@ export const auth = (
       break
     }
     case authEnum.basic: {
+      if (tokenType !== tokenTypeEnum.access) {
+        badRequestException('Refresh token must use Bearer authentication')
+      }
+
       const data = Buffer.from(token, 'base64').toString('utf8')
       const separator = data.indexOf(':')
       if (separator < 1) {

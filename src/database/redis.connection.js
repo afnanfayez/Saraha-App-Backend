@@ -11,15 +11,15 @@ redisClient.on('ready', () => {
   console.log('Redis connected successfully')
 })
 
-redisClient.on('error', (error) => {
-  console.error('Redis Client Error', error)
+redisClient.on('error', () => {
+  console.error('Redis connection or operation failed')
 })
 
 export const redisConnect = async () => {
   try {
     await redisClient.connect()
-  } catch (error) {
-    console.log(error.message)
+  } catch {
+    console.error('Redis connection failed')
     process.exit(1)
   }
 }

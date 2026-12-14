@@ -6,8 +6,8 @@ export const dbConnect = async () => {
     await mongoose.connect(DB_URI)
     await mongoose.syncIndexes()
     console.log('Database connected successfully')
-  } catch (error) {
-    console.log(error.message)
+  } catch {
+    console.error('Database connection failed')
     process.exit(1)
   }
 }
