@@ -3,11 +3,26 @@ import { auth, authorization } from '../../common/middleware/index.js'
 import { roleEnum } from '../../common/enums/role.enum.js'
 import { successResponse } from '../../common/utils/response.js'
 import { validation } from '../../common/middleware/validator.js'
-import { getUserProfile, profile } from './user.service.js'
-import { userProfileSchema, userUploadSchema } from './user.validation.js'
-import { uploadFiles, processFile } from '../../common/middleware/file-upload.js'
+import {
+  getUserProfile,
+  profile,
+  updateProfileImage
+} from './user.service.js'
+import {
+  userProfileSchema,
+  userUploadParamsSchema,
+  userUploadSchema
+} from './user.validation.js'
+import {
+  uploadFiles,
+  processFile,
+  removeUploadedFile
+} from '../../common/middleware/file-upload.js'
 import { imageFileTypes } from '../../common/enums/file-type.enum.js'
-import { badRequestException } from '../../common/utils/exceptions.js'
+import {
+  badRequestException,
+  forbiddenException
+} from '../../common/utils/exceptions.js'
 
 export const userController = Router()
 
@@ -32,30 +47,56 @@ const uploadUserImage = uploadFiles({
   types: imageFileTypes
 })
 
+const authorizeOwnProfile = (req, res, next) => {
+  if (req.validated.params.id.toLowerCase() !== String(req.user.id).toLowerCase()) {
+    forbiddenException('You can only update your own profile image')
+  }
+  next()
+}
+
+const cleanupUploadOnError = (error, req, res, next) => {
+  removeUploadedFile(req.file)
+  next(error)
+}
+
 userController.post(
   '/:id',
-  validation(userUploadSchema),
+  validation(userUploadParamsSchema),
+  authorizeOwnProfile,
   uploadUserImage.single('image'),
   processFile({
     storageType: 'disk',
     storageFolder: 'users',
     types: imageFileTypes
   }),
+  validation(userUploadSchema),
   async (req, res) => {
     if (!req.file) badRequestException('Image file is required')
 
-    return successResponse({
-      res,
-      message: 'Image uploaded successfully',
-      data: {
+    try {
+      const user = await updateProfileImage({
         userId: req.validated.params.id,
-        filename: req.file.filename,
-        originalname: req.file.originalname,
-        mimetype: req.file.mimetype,
-        size: req.file.size
-      }
-    })
-  }
+        file: req.validated.file
+      })
+
+      return successResponse({
+        res,
+        message: 'Image uploaded successfully',
+        data: {
+          userId: user.id,
+          image: user.image,
+          filename: req.validated.file.filename,
+          originalname: req.validated.file.originalname,
+          mimetype: req.validated.file.mimetype,
+          size: req.validated.file.size
+        }
+      })
+    } catch (error) {
+      removeUploadedFile(req.file)
+      throw error
+    }
+  },
+  cleanupUploadOnError
 )
 
 userController.get('/profile', async (req, res) => {

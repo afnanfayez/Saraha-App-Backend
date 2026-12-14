@@ -1,5 +1,6 @@
 import express from 'express'
 import cors from 'cors'
+import { resolve } from 'node:path'
 import { port } from './config/config.service.js'
 import { dbConnect } from './database/connection.js'
 import { redisConnect } from './database/redis.connection.js'
@@ -12,6 +13,10 @@ const bootstrap = async () => {
 
   app.use(cors())
   app.use(express.json())
+  app.use('/uploads', express.static(resolve(process.cwd(), 'uploads'), {
+    dotfiles: 'deny',
+    index: false
+  }))
 
   await dbConnect()
   await redisConnect()

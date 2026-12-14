@@ -28,8 +28,51 @@ const ensureStorageFolder = (storageFolder) => {
   return directory
 }
 
-const createFilename = (originalname = 'upload') =>
-  `${Date.now()}-${randomUUID()}-${basename(originalname)}`
+const extensionByType = Object.freeze({
+  [fileTypeEnum.JPEG]: '.jpg',
+  [fileTypeEnum.JPG]: '.jpg',
+  [fileTypeEnum.PNG]: '.png',
+  [fileTypeEnum.PDF]: '.pdf'
+})
+
+const createFilename = (mimetype) =>
+  `${Date.now()}-${randomUUID()}${extensionByType[normalizeMimeType(mimetype)] ?? '.bin'}`
+
+export const removeUploadedFile = (file) => {
+  if (!file?.path) return false
+
+  const filePath = resolve(file.path)
+  if (filePath === uploadRoot || !filePath.startsWith(`${uploadRoot}${sep}`)) {
+    return false
+  }
+
+  if (!existsSync(filePath)) return false
+  try {
+    unlinkSync(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export const removeStoredUpload = ({ image, storageFolder = 'general' }) => {
+  const expectedPrefix = `/uploads/${storageFolder}/`
+  if (typeof image !== 'string' || !image.startsWith(expectedPrefix)) return false
+
+  const directory = resolveStorageFolder(storageFolder)
+  const filename = basename(image.slice(expectedPrefix.length))
+  const filePath = resolve(directory, filename)
+  if (!filePath.startsWith(`${directory}${sep}`) || !existsSync(filePath)) {
+    return false
+  }
+
+  try {
+    unlinkSync(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const getUploadedFiles = (req) => {
   if (req.file) return [req.file]
@@ -69,7 +112,7 @@ const createUploadMiddleware = ({
             }
           },
           filename: (req, file, callback) => {
-            callback(null, createFilename(file.originalname))
+            callback(null, createFilename(file.mimetype))
           }
         })
       : null
@@ -125,10 +168,15 @@ export const processFile = ({
           ? await fileTypeFromBuffer(file.buffer)
           : await fileTypeFromFile(file.path)
         const detectedMimeType = normalizeMimeType(detected?.mime)
+        const declaredMimeType = normalizeMimeType(file.mimetype)
 
         return {
           file,
-          valid: Boolean(detectedMimeType && allowedTypes.includes(detectedMimeType))
+          valid: Boolean(
+            detectedMimeType &&
+            detectedMimeType === declaredMimeType &&
+            allowedTypes.includes(detectedMimeType)
+          )
         }
       } catch {
         return { file, valid: false }
@@ -141,9 +189,7 @@ export const processFile = ({
 
     if (invalidFiles.length > 0) {
       if (storageType === 'disk') {
-        for (const file of invalidFiles) {
-          if (file.path && existsSync(file.path)) unlinkSync(file.path)
-        }
+        for (const file of files) removeUploadedFile(file)
       }
       badRequestException('Invalid file content')
     }
@@ -151,7 +197,7 @@ export const processFile = ({
     if (storageType === 'memory') {
       const directory = ensureStorageFolder(storageFolder)
       await Promise.all(files.map(async (file) => {
-        file.filename = createFilename(file.originalname)
+        file.filename = createFilename(file.mimetype)
         file.destination = directory
         file.path = resolve(directory, file.filename)
         writeFileSync(file.path, file.buffer)
@@ -160,6 +206,7 @@ export const processFile = ({
 
     return next()
   } catch (error) {
+    for (const file of getUploadedFiles(req)) removeUploadedFile(file)
     return next(error)
   }
 }
