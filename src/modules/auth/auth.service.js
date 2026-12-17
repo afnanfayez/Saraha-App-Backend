@@ -11,6 +11,7 @@ import {
 } from '../../common/utils/exceptions.js'
 import { logoutActionEnum } from '../../common/enums/logout-action.enum.js'
 import { otpSubjectEnum } from '../../common/enums/otp-subject.enum.js'
+import { EmailEventEnum } from '../../common/enums/email-event.enum.js'
 import {
   set,
   setIfNotExists,
@@ -18,19 +19,21 @@ import {
   getDel,
   del,
   ttl as getCacheTtl,
-  exists,
   expire,
-  increment,
   deleteByPrefix,
+  reserveOtpForSending,
+  consumeOtpIfUnchanged,
+  recordWrongOtpAttempt,
   getOtpCacheKey,
   getOtpTrailsCacheKey,
   getWrongOtpTrailsCacheKey,
   getUserBlockCacheKey,
+  getOtpResendCooldownCacheKey,
   getPasswordResetAuthorizationCacheKey,
   getRevokedTokenCacheKey,
   getRevokedTokenCachePrefix
 } from '../../common/services/cache.service.js'
-import { emailDelivery } from '../../common/events/email.event.js'
+import { emailEvent } from '../../common/events/email.event.js'
 import {
   createLoginTokens,
   encryption,
@@ -48,20 +51,15 @@ const googleClient = new OAuth2Client()
 const OTP_TTL_SECONDS = 300
 const PASSWORD_RESET_AUTH_TTL_SECONDS = 600
 const ATTEMPT_TTL_SECONDS = 900
-const maxTrials = Number(MAX_TRIALS) > 0 ? Number(MAX_TRIALS) : 5
+const maxTrials = Number.isSafeInteger(Number(MAX_TRIALS)) && Number(MAX_TRIALS) > 0
+  ? Number(MAX_TRIALS)
+  : 5
 
-const otpEmailContent = Object.freeze({
-  [otpSubjectEnum.SIGNUP]: {
-    subject: 'Confirm your email',
-    title: 'Confirm your email',
-    message: 'Use the code below to confirm your email address.'
-  },
-  [otpSubjectEnum.FORGOT_PASSWORD]: {
-    subject: 'Reset your password',
-    title: 'Reset your password',
-    message: 'Use the code below to reset your password.'
-  }
-})
+const formatDuration = (seconds) => {
+  const amount = seconds % 60 === 0 ? seconds / 60 : seconds
+  const unit = seconds % 60 === 0 ? 'minute' : 'second'
+  return `${amount} ${unit}${amount === 1 ? '' : 's'}`
+}
 
 const otpDigest = ({ otp, userId, subject }) => createHmac(
   'sha256',
@@ -89,55 +87,21 @@ const credentialsChangedAt = () =>
 
 export const checkIfUserBlocked = async (userId, subject) => {
   const key = getUserBlockCacheKey(userId, subject)
+  let remainingSeconds = await getCacheTtl({ key })
 
-  if (await exists({ key })) {
-    const remainingSeconds = await getCacheTtl({ key })
-    const waitMinutes = Math.max(1, Math.ceil(remainingSeconds / 60))
-    tooManyRequestsException('Too many attempts. Try again in ' + waitMinutes + ' minutes')
-  }
-}
-
-const setBlock = async (userId, subject) => {
-  await set({
-    key: getUserBlockCacheKey(userId, subject),
-    value: true,
-    ttl: ATTEMPT_TTL_SECONDS
-  })
-  await checkIfUserBlocked(userId, subject)
-}
-
-const recordSendAttempt = async (userId, subject) => {
-  const key = getOtpTrailsCacheKey(userId, subject)
-  const attempts = await increment({ key })
-
-  if (attempts === 1) {
-    await expire({ key, seconds: ATTEMPT_TTL_SECONDS })
+  if (remainingSeconds === -2) return
+  if (remainingSeconds === -1) {
+    const repaired = await expire({ key, seconds: ATTEMPT_TTL_SECONDS })
+    if (!repaired) return
+    remainingSeconds = ATTEMPT_TTL_SECONDS
   }
 
-  if (attempts > maxTrials) {
-    await setBlock(userId, subject)
+  if (remainingSeconds > 0) {
+    tooManyRequestsException(
+      `Too many attempts. Try again in ${formatDuration(remainingSeconds)}`,
+      remainingSeconds
+    )
   }
-}
-
-const recordWrongOtpAttempt = async (userId, subject) => {
-  const key = getWrongOtpTrailsCacheKey(userId, subject)
-  const attempts = await increment({ key })
-
-  if (attempts === 1) {
-    await expire({ key, seconds: ATTEMPT_TTL_SECONDS })
-  }
-
-  if (attempts >= maxTrials) {
-    await setBlock(userId, subject)
-  }
-}
-
-const clearOtpAttemptState = async (userId, subject) => {
-  await Promise.all([
-    del({ key: getOtpTrailsCacheKey(userId, subject) }),
-    del({ key: getWrongOtpTrailsCacheKey(userId, subject) }),
-    del({ key: getUserBlockCacheKey(userId, subject) })
-  ])
 }
 
 const findResettableUser = async (email) => {
@@ -161,83 +125,97 @@ const getConfirmedSystemUser = async (email) => {
   return user
 }
 
-const compareOtp = (storedDigest, { otp, user, subject }) =>
-  safeDigestEqual(storedDigest, otpDigest({
-    otp,
-    userId: user.id,
-    subject
-  }))
+const throwForOtpVerificationResult = (result) => {
+  if (result.status === -2 || (result.status === 0 && result.ttl > 0)) {
+    const retryAfter = result.ttl > 0 ? result.ttl : ATTEMPT_TTL_SECONDS
+    tooManyRequestsException(
+      `Too many incorrect OTP attempts. Try again in ${formatDuration(retryAfter)}`,
+      retryAfter
+    )
+  }
 
-const verifyOtp = async ({ user, otp, subject, consume = false }) => {
+  unauthorizedException('Invalid or expired OTP')
+}
+
+const verifyOtp = async ({ user, otp, subject }) => {
   await checkIfUserBlocked(user.id, subject)
-
   const key = getOtpCacheKey(user.id, subject)
-  const cachedDigest = await get({ key })
+  const blockKey = getUserBlockCacheKey(user.id, subject)
+  const candidateDigest = otpDigest({ otp, userId: user.id, subject })
+  const storedDigest = await get({ key })
 
-  if (!compareOtp(cachedDigest, { otp, user, subject })) {
-    await recordWrongOtpAttempt(user.id, subject)
-    unauthorizedException('Invalid or expired OTP')
+  if (!safeDigestEqual(storedDigest, candidateDigest)) {
+    const result = await recordWrongOtpAttempt({
+      otpKey: key,
+      wrongTrialsKey: getWrongOtpTrailsCacheKey(user.id, subject),
+      blockKey,
+      maxTrials,
+      blockTtl: ATTEMPT_TTL_SECONDS,
+      trialsTtl: ATTEMPT_TTL_SECONDS
+    })
+    throwForOtpVerificationResult(result)
   }
 
-  if (consume) {
-    const consumedDigest = await getDel({ key })
-    if (!compareOtp(consumedDigest, { otp, user, subject })) {
-      unauthorizedException('Invalid or expired OTP')
-    }
-  }
-
+  const result = await consumeOtpIfUnchanged({
+    otpKey: key,
+    blockKey,
+    storedValue: storedDigest,
+    blockTtl: ATTEMPT_TTL_SECONDS
+  })
+  if (result.status !== 1) throwForOtpVerificationResult(result)
   return key
 }
 
 export const createAndSendOTP = async ({
   user,
   subject,
-  title,
-  message,
-  emailSubject
+  onExistingOtp = 'conflict'
 }) => {
-  await checkIfUserBlocked(user.id, subject)
-  await recordSendAttempt(user.id, subject)
-
   const otp = String(randomInt(0, 10000)).padStart(4, '0')
-  const content = otpEmailContent[subject] ?? {}
   const key = getOtpCacheKey(user.id, subject)
   const digest = otpDigest({ otp, userId: user.id, subject })
-
-  await set({
-    key,
+  const result = await reserveOtpForSending({
+    otpKey: key,
+    trialsKey: getOtpTrailsCacheKey(user.id, subject),
+    blockKey: getUserBlockCacheKey(user.id, subject),
+    resetAuthorizationKey: getPasswordResetAuthorizationCacheKey(user.id),
     value: digest,
-    ttl: OTP_TTL_SECONDS
+    maxTrials,
+    otpTtl: OTP_TTL_SECONDS,
+    blockTtl: ATTEMPT_TTL_SECONDS,
+    trialsTtl: ATTEMPT_TTL_SECONDS,
+    invalidateResetAuthorization: subject === otpSubjectEnum.FORGOT_PASSWORD
   })
-  if (subject === otpSubjectEnum.FORGOT_PASSWORD) {
-    await del({ key: getPasswordResetAuthorizationCacheKey(user.id) })
+
+  if (result.status === -1) {
+    if (onExistingOtp === 'skip') {
+      return { sent: false, retryAfter: result.ttl }
+    }
+
+    conflictException('Old OTP still valid', result.ttl)
   }
 
-  try {
-    await emailDelivery.sendOtp({
-      email: user.email,
-      otp,
-      subject: emailSubject ?? content.subject,
-      title: title ?? content.title,
-      message: message ?? content.message,
-      expiresIn: '5 minutes'
-    })
-  } catch {
-    const currentDigest = await get({ key })
-    if (safeDigestEqual(currentDigest, digest)) {
-      const removedDigest = await getDel({ key })
-      if (!safeDigestEqual(removedDigest, digest)) {
-        applicationException({
-          message: 'Unable to send OTP email',
-          cause: 502
-        })
-      }
-    }
-    applicationException({
-      message: 'Unable to send OTP email',
-      cause: 502
-    })
+  if (result.status !== 1) {
+    const retryAfter = result.ttl > 0 ? result.ttl : ATTEMPT_TTL_SECONDS
+    tooManyRequestsException(
+      `Too many OTP requests. Try again in ${formatDuration(retryAfter)}`,
+      retryAfter
+    )
   }
+
+  const expiresIn = formatDuration(OTP_TTL_SECONDS)
+  const eventName = subject === otpSubjectEnum.FORGOT_PASSWORD
+    ? EmailEventEnum.FORGOT_PASSWORD
+    : EmailEventEnum.SIGNUP
+
+  emailEvent.emit(eventName, {
+    email: user.email,
+    otp,
+    subject,
+    expiresIn
+  })
+
+  return { sent: true, retryAfter: OTP_TTL_SECONDS }
 }
 
 export const signup = async (data) => {
@@ -291,7 +269,8 @@ export const login = async (data) => {
   if (!user.confirmEmail) {
     await createAndSendOTP({
       user,
-      subject: otpSubjectEnum.SIGNUP
+      subject: otpSubjectEnum.SIGNUP,
+      onExistingOtp: 'skip'
     })
     unauthorizedException('Please confirm your email first')
   }
@@ -299,10 +278,29 @@ export const login = async (data) => {
   return createLoginTokens(user)
 }
 
-const revokeToken = async ({ sub, jti, exp }) => {
-  const ttl = exp - Math.floor(Date.now() / 1000)
+const revokeTokens = async ({ sub, jti, exp }) => {
+  if (
+    typeof sub !== 'string' ||
+    !sub ||
+    typeof jti !== 'string' ||
+    !jti ||
+    !Number.isInteger(exp)
+  ) {
+    unauthorizedException('Invalid token')
+  }
 
-  if (ttl <= 0) unauthorizedException('Invalid or expired token')
+  const nowInMilliseconds = Date.now()
+  const nowInSeconds = Math.ceil(nowInMilliseconds / 1000)
+  const lectureTtl = exp - nowInSeconds
+  // Round up the exact remaining lifetime so Redis cannot drop the marker early.
+  const ttl = Math.max(
+    lectureTtl,
+    Math.ceil((exp * 1000 - nowInMilliseconds) / 1000)
+  )
+
+  if (!Number.isSafeInteger(ttl) || ttl <= 0) {
+    unauthorizedException('Invalid or expired token')
+  }
 
   const result = await setIfNotExists({
     key: getRevokedTokenCacheKey({ userId: sub, jti }),
@@ -310,7 +308,7 @@ const revokeToken = async ({ sub, jti, exp }) => {
     ttl
   })
 
-  if (result !== 'OK') unauthorizedException('Token revoked')
+  if (result !== 'OK') unauthorizedException('This token is revoked')
 }
 
 export const rotateToken = async (user, decoded) => {
@@ -322,7 +320,7 @@ export const rotateToken = async (user, decoded) => {
   if (Date.now() < accessExpiresAt) conflictException('Access token still valid')
 
   const tokens = createLoginTokens(user)
-  await revokeToken(decoded)
+  await revokeTokens(decoded)
   return tokens
 }
 
@@ -340,26 +338,21 @@ export const logout = async ({
     return
   }
 
-  await revokeToken(decoded)
+  await revokeTokens(decoded)
 }
 
 export const confirmEmail = async ({ email, otp }) => {
   const user = await userRepo.findOne({ filter: { email } })
   if (!user) notFoundException('User not found')
+  if (user.provider !== providerEnum.system) unauthorizedException('Invalid or expired OTP')
   if (user.confirmEmail) conflictException('Email is already confirmed')
 
-  await verifyOtp({
-    user,
-    otp,
-    subject: otpSubjectEnum.SIGNUP,
-    consume: true
-  })
+  await verifyOtp({ user, otp, subject: otpSubjectEnum.SIGNUP })
 
   await userRepo.findByIdAndUpdate({
     id: user.id,
     update: { $set: { confirmEmail: new Date() } }
   })
-  await clearOtpAttemptState(user.id, otpSubjectEnum.SIGNUP)
 }
 
 export const sendOtp = async ({ email }) => {
@@ -371,34 +364,82 @@ export const sendOtp = async ({ email }) => {
     user.confirmEmail
   ) return
 
-  await createAndSendOTP({
-    user,
-    subject: otpSubjectEnum.SIGNUP
-  })
+  try {
+    await createAndSendOTP({
+      user,
+      subject: otpSubjectEnum.SIGNUP,
+      onExistingOtp: 'skip'
+    })
+  } catch (error) {
+    // Keep this public endpoint's response uniform for unknown and ineligible users.
+    if (error?.cause !== 429) throw error
+  }
 }
 
 export const resendOtp = async ({ email, subject = otpSubjectEnum.SIGNUP }) => {
-  const user = await userRepo.findOne({ filter: { email } })
+  const emailDigest = createHmac('sha256', Buffer.from(ENC_KEY, 'hex'))
+    .update(email.trim().toLowerCase())
+    .digest('hex')
+  const cooldownKey = getOtpResendCooldownCacheKey(emailDigest, subject)
+  const firstRequest = await setIfNotExists({
+    key: cooldownKey,
+    value: true,
+    ttl: OTP_TTL_SECONDS
+  })
 
-  // Keep resend responses uniform for unknown and ineligible accounts.
-  if (!user) return
-  if (subject === otpSubjectEnum.SIGNUP) {
-    if (user.provider !== providerEnum.system || user.confirmEmail) return
-  } else if (subject === otpSubjectEnum.FORGOT_PASSWORD) {
-    if (!user.confirmEmail || user.provider !== providerEnum.system || !user.password) return
+  if (firstRequest !== 'OK') {
+    let remainingSeconds = await getCacheTtl({ key: cooldownKey })
+    if (remainingSeconds === -1) {
+      await expire({ key: cooldownKey, seconds: OTP_TTL_SECONDS })
+      remainingSeconds = OTP_TTL_SECONDS
+    }
+    return {
+      sent: false,
+      retryAfter: remainingSeconds > 0 ? remainingSeconds : OTP_TTL_SECONDS
+    }
   }
 
-  await createAndSendOTP({ user, subject })
+  const user = await userRepo.findOne({ filter: { email } })
+
+  // Keep the response and retry window independent of account eligibility.
+  if (!user) return { sent: false, retryAfter: OTP_TTL_SECONDS }
+  if (subject === otpSubjectEnum.SIGNUP) {
+    if (user.provider !== providerEnum.system || user.confirmEmail) {
+      return { sent: false, retryAfter: OTP_TTL_SECONDS }
+    }
+  } else if (subject === otpSubjectEnum.FORGOT_PASSWORD) {
+    if (!user.confirmEmail || user.provider !== providerEnum.system || !user.password) {
+      return { sent: false, retryAfter: OTP_TTL_SECONDS }
+    }
+  }
+
+  try {
+    const result = await createAndSendOTP({ user, subject, onExistingOtp: 'skip' })
+    return {
+      sent: Boolean(result?.sent),
+      retryAfter: OTP_TTL_SECONDS
+    }
+  } catch (error) {
+    // Rate-limit responses stay generic on this unauthenticated email endpoint.
+    if (error?.cause !== 429) throw error
+    return { sent: false, retryAfter: OTP_TTL_SECONDS }
+  }
 }
 
 export const forgotPassword = async ({ email }) => {
   const user = await findResettableUser(email)
   if (!user) return
 
-  await createAndSendOTP({
-    user,
-    subject: otpSubjectEnum.FORGOT_PASSWORD
-  })
+  try {
+    await createAndSendOTP({
+      user,
+      subject: otpSubjectEnum.FORGOT_PASSWORD,
+      onExistingOtp: 'skip'
+    })
+  } catch (error) {
+    // Password recovery always keeps a generic response, including when throttled.
+    if (error?.cause !== 429) throw error
+  }
 }
 
 export const verifyForgetPasswordOtp = async ({ email, otp }) => {
@@ -406,8 +447,7 @@ export const verifyForgetPasswordOtp = async ({ email, otp }) => {
   await verifyOtp({
     user,
     otp,
-    subject: otpSubjectEnum.FORGOT_PASSWORD,
-    consume: true
+    subject: otpSubjectEnum.FORGOT_PASSWORD
   })
 
   const resetToken = randomBytes(32).toString('hex')
@@ -416,7 +456,6 @@ export const verifyForgetPasswordOtp = async ({ email, otp }) => {
     value: resetTokenDigest(resetToken),
     ttl: PASSWORD_RESET_AUTH_TTL_SECONDS
   })
-  await clearOtpAttemptState(user.id, otpSubjectEnum.FORGOT_PASSWORD)
 
   return {
     resetToken,
@@ -452,7 +491,6 @@ export const resetPassword = async ({ email, resetToken, password }) => {
 
   if (!updatedUser) notFoundException('User not found')
   await del({ key: getOtpCacheKey(user.id, otpSubjectEnum.FORGOT_PASSWORD) })
-  await clearOtpAttemptState(user.id, otpSubjectEnum.FORGOT_PASSWORD)
 }
 
 export const verifyGoogleAccount = async (idToken) => {

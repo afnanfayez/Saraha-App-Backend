@@ -63,12 +63,15 @@ authController.post('/send-otp', validation(sendOtpSchema), async (req, res) => 
 
   return successResponse({
     res,
-    message: 'OTP sent successfully'
+    message: 'If the account is eligible, an OTP has been sent'
   })
 })
 
 authController.post('/resend-otp', validation(resendOtpSchema), async (req, res) => {
-  await resendOtp(req.validated.body)
+  const result = await resendOtp(req.validated.body)
+  if (Number.isSafeInteger(result?.retryAfter) && result.retryAfter > 0) {
+    res.set('Retry-After', String(result.retryAfter))
+  }
 
   return successResponse({
     res,
@@ -84,7 +87,7 @@ authController.post(
 
     return successResponse({
       res,
-      message: 'Password reset OTP sent successfully'
+      message: 'If the account is eligible, a password reset OTP has been sent'
     })
   }
 )
