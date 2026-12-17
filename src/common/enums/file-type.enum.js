@@ -10,3 +10,8 @@ export const imageFileTypes = Object.freeze([
   fileTypeEnum.JPG,
   fileTypeEnum.PNG
 ])
+
+export const fileTypeGroups = Object.freeze({
+  images: imageFileTypes,
+  documents: Object.freeze([fileTypeEnum.PDF])
+})
