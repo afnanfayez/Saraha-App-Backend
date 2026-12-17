@@ -34,7 +34,7 @@ The application reads .env.development when NODE_ENV=development and .env.produc
 | JWT_ACCESS_ADMIN_SECRET, JWT_REFRESH_ADMIN_SECRET | Admin token signing secrets |
 | JWT_ACCESS_EXPIRATION | Access token lifetime in seconds |
 | JWT_REFRESH_EXPIRATION | Refresh token lifetime in seconds |
-| MAX_TRIALS | Maximum OTP sends and incorrect verification attempts per subject in the 15-minute window |
+| MAX_TRIALS | Maximum accepted OTP sends and incorrect verification attempts per user and subject in the 15-minute window (default 5) |
 
 Use separate, randomly generated values for the encryption key and JWT secrets. ENC_KEY must be 64 hexadecimal characters for AES-256. Do not place production values in .env.example.
 
@@ -64,8 +64,8 @@ Passwords follow the existing 5–20 character policy. Gender is a numeric value
 | Method and path | Auth | Request | Success |
 |---|---|---|---|
 | POST /auth/signup | None | {"email":"user@example.com","password":"secret1","confirmPassword":"secret1","username":"Sample User","phone":"+15551234567","gender":0} | 201 with data.userId and data.email; sends an email verification OTP |
-| POST /auth/send-otp | None | {"email":"user@example.com"} | Sends/replaces a signup verification OTP; response never includes the code |
-| POST /auth/resend-otp | None | {"email":"user@example.com","subject":"signup"}; subject is optional and defaults to signup | Replaces the previous OTP. subject may also be forgot-password |
+| POST /auth/send-otp | None | {"email":"user@example.com"} | Sends a signup verification OTP when eligible and no valid OTP is active; response never includes the code |
+| POST /auth/resend-otp | None | {"email":"user@example.com","subject":"signup"}; subject is optional and defaults to signup | Sends an OTP for an eligible account when its cooldown allows; response stays generic and includes `Retry-After`; subject may also be forgot-password |
 | POST /auth/confirm-email | None | {"email":"user@example.com","otp":"1234"} | Confirms email; OTP is one-use and expires after 5 minutes |
 | POST /auth/login | None | {"email":"user@example.com","password":"secret1"} | data.accessToken and data.refreshToken |
 | POST /auth/login-with-gmail | None | {"idToken":"<Google ID token>"} | data.accessToken and data.refreshToken; may return 201 for a new Google account |
@@ -76,7 +76,9 @@ Successful signup example: {"message":"User created successfully","status":201,"
 
 Google login verifies the ID token signature, configured audience, verified email, and subject on the backend. An existing system account with the same email is not automatically linked to Google.
 
-`/auth/send-otp` returns the same success response for unknown, ineligible, or already-confirmed accounts. It generates and emails an OTP only for an existing, unconfirmed system account.
+`/auth/send-otp` returns the same success response for unknown, ineligible, blocked, or already-confirmed accounts. It generates and emails an OTP only for an existing, unconfirmed system account. It never replaces an active OTP; a repeated request during its lifetime is silently ignored to keep the endpoint response generic.
+
+`/auth/resend-otp` accepts only `signup` and `forgot-password`. Signup codes are limited to unconfirmed system accounts; reset codes are limited to confirmed system accounts with a local password. An active code is never replaced. The endpoint keeps the same success response for eligible, unknown, blocked, and ineligible addresses and returns a `Retry-After` cooldown, so its status does not reveal account registration. A new code can be requested after the five-minute cooldown expires.
 
 ### Password recovery
 
@@ -86,7 +88,7 @@ Complete these requests in order. A verified OTP produces a short-lived, single-
 
    Body: {"email":"user@example.com"}
 
-   The response is intentionally the same for unknown or ineligible accounts. Eligible accounts receive a password-reset OTP.
+   The response is intentionally the same for unknown, ineligible, already-throttled, or still-pending accounts. Eligible accounts receive one password-reset OTP; repeated requests do not replace a valid code or send a duplicate email.
 
 2. POST /auth/verify-forget-password-otp
 
@@ -116,7 +118,7 @@ Complete these requests in order. A verified OTP produces a short-lived, single-
 | GET /user/admin-profile | Admin access token | None | Admin's safe profile |
 | POST /user/:id | Access token for the same :id | multipart/form-data, file field image | Saves image path to the user and returns its metadata |
 
-Profile images are stored under uploads/users, served at /uploads/users/<filename>, limited to 5 MiB, and restricted to JPEG or PNG content. The upload checks both the declared MIME type and file signature.
+Profile images are stored under uploads/users, served at /uploads/users/<filename>, limited to 5 MiB, and restricted to JPEG or PNG content. The reusable upload middleware supports disk and bounded memory storage, and supports `single()`, `array()`, `any()`, `fields()`, and `none()` without adding demonstration routes to production. The profile route accepts only the `image` field through `single()`. Multipart text fields remain in `req.body`. Declared MIME type and file signature are both checked.
 
 An upload response includes data.userId, data.image, data.filename, data.originalname, data.mimetype, and data.size. The route rejects missing files, invalid image content, oversize uploads, and profile IDs that do not match the authenticated user's ID.
 
@@ -131,14 +133,15 @@ The HTTP status is authoritative. The centralized error handler returns an objec
 | 403 | Uploading to another user's profile or using an admin-only route as a regular user |
 | 404 | Login email/password combination not found |
 | 409 | Duplicate signup, already-confirmed email, or token rotation requested while the access token is still valid |
-| 429 | OTP send or verification attempt limit reached |
-| 502 | Email delivery failed |
+| 429 | OTP verification or unconfirmed-login OTP limits; rate-limit errors include `Retry-After`. Public send and recovery endpoints keep their generic response |
 | 503 | Google login is requested without a configured Google Client ID |
 
 ## Redis and OTP behavior
 
-Redis is required by the current application for OTP state, attempt limits, reset authorization, and token revocation. Use a Redis server version 6.2 or newer for the atomic GETDEL operation. OTP values are generated with a cryptographic random source and stored as purpose-bound HMAC digests with a 5-minute TTL. Password-reset authorization is random, stored as a digest, and expires after 10 minutes. OTP sends and incorrect verification attempts use separate counters per subject in a 15-minute window; reaching the limit blocks that subject until the window expires. Resending replaces the previous OTP.
+Redis is required by the current application for OTP state, attempt limits, reset authorization, and token revocation. Use a Redis server version 6.2 or newer for atomic GETDEL operations. OTP values are generated with a cryptographic random source and stored as purpose-bound HMAC digests with a 5-minute TTL. Password-reset authorization is random, stored as a digest, single-use, and expires after 10 minutes. Send and incorrect-verification counters are separate for each user and OTP subject. Five sends are accepted in the 15-minute counter window; an additional request creates a 15-minute block. Five wrong OTP attempts create the same duration block for that subject. Active blocks are not extended by repeated requests, and correct OTPs are rejected while a block is active. Atomic Redis scripts reserve new OTPs, enforce limits, and consume the unchanged OTP after Node.js performs a constant-time digest comparison. Send and wrong-attempt counters are retained until their own expirations so successful verification cannot reset either limit.
+
+Signup and forgot-password emails use the shared EventEmitter and HTML template. Email delivery listeners handle errors without logging OTPs or SMTP details. Because these listeners run asynchronously, a failed email leaves the HMAC OTP active until its five-minute expiry; the user can request another code after it expires. This avoids immediately resending or replacing a code while its delivery status is uncertain.
 
 ## Tests
 
-Run `npm test` to invoke Node's built-in test runner for the project's test files.
+Run `npm test` to invoke Node's built-in test runner for both the Lecture 1 and Lecture 2 regression files. File processing is exercised in temporary test directories with local Express test servers; those tests do not contact MongoDB, Redis, or SMTP.
