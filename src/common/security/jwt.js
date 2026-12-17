@@ -57,6 +57,10 @@ export const verifyToken = async ({
   token,
   tokenType = tokenTypeEnum.access
 }) => {
+  if (!Object.values(tokenTypeEnum).includes(tokenType)) {
+    unauthorizedException('Invalid token type')
+  }
+
   const decoded = jwt.decode(token)
   if (!decoded || typeof decoded !== 'object') {
     unauthorizedException('Invalid or expired token')
@@ -74,7 +78,9 @@ export const verifyToken = async ({
   }
 
   if (
+    typeof verifiedPayload.sub !== 'string' ||
     !verifiedPayload.sub ||
+    typeof verifiedPayload.jti !== 'string' ||
     !verifiedPayload.jti ||
     !Number.isInteger(verifiedPayload.iat) ||
     !Number.isInteger(verifiedPayload.exp)
@@ -90,7 +96,7 @@ export const verifyToken = async ({
   })
 
   if (isRevoked) {
-    unauthorizedException('Token revoked')
+    unauthorizedException('This token is revoked')
   }
 
   const user = await userRepo.findById({ id: verifiedPayload.sub })
@@ -106,7 +112,7 @@ export const verifyToken = async ({
     credentialsChangedAtSeconds !== null &&
     verifiedPayload.iat < credentialsChangedAtSeconds
   ) {
-    unauthorizedException('Token revoked')
+    unauthorizedException('This token is revoked')
   }
 
   return verifiedPayload
