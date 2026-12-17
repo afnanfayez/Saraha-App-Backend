@@ -16,6 +16,10 @@ export const globalErrorHandler = (error, req, res, next) => {
       ? 'Invalid JSON body'
       : error.message || 'Something went wrong'
 
+  if (Number.isSafeInteger(error?.retryAfter) && error.retryAfter > 0) {
+    res.set('Retry-After', String(error.retryAfter))
+  }
+
   res.status(status).json({
     message,
     ...(isProduction ? {} : { stack: error.stack })
