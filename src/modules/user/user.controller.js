@@ -16,7 +16,8 @@ import {
 import {
   uploadFiles,
   processFile,
-  removeUploadedFile
+  cleanupRequestUploads,
+  releaseRequestUploads
 } from '../../common/middleware/file-upload.js'
 import { imageFileTypes } from '../../common/enums/file-type.enum.js'
 import {
@@ -55,8 +56,7 @@ const authorizeOwnProfile = (req, res, next) => {
 }
 
 const cleanupUploadOnError = (error, req, res, next) => {
-  removeUploadedFile(req.file)
-  next(error)
+  cleanupRequestUploads(req).then(() => next(error), next)
 }
 
 userController.post(
@@ -79,6 +79,8 @@ userController.post(
         file: req.validated.file
       })
 
+      releaseRequestUploads(req)
+
       return successResponse({
         res,
         message: 'Image uploaded successfully',
@@ -92,7 +94,7 @@ userController.post(
         }
       })
     } catch (error) {
-      removeUploadedFile(req.file)
+      await cleanupRequestUploads(req)
       throw error
     }
   },

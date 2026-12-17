@@ -18,7 +18,7 @@ export const userUploadParamsSchema = (lang = langEnum.EN) => z.object({
 })
 
 export const userUploadSchema = (lang = langEnum.EN) => z.object({
-  body: z.strictObject({}).default({}),
+  body: z.object({}).passthrough().default({}),
   params: uploadParams(lang),
   file: z.object({
     originalname: z.string(),

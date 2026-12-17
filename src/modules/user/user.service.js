@@ -49,7 +49,7 @@ export const updateProfileImage = async ({ userId, file }) => {
 
   if (!updatedUser) notFoundException('User not found')
   if (currentUser.image && currentUser.image !== image) {
-    removeStoredUpload({ image: currentUser.image, storageFolder: 'users' })
+    await removeStoredUpload({ image: currentUser.image, storageFolder: 'users' })
   }
 
   return updatedUser
