@@ -25,7 +25,11 @@ import {
   forbiddenException
 } from '../../common/utils/exceptions.js'
 
-export const userController = Router()
+export const userController = Router({
+  caseSensitive: true,
+  strict: true,
+  mergeParams: true
+})
 
 userController.get(
   '/user-profile/:userId',

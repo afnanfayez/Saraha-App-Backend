@@ -46,7 +46,7 @@ export const otpEmailListener = async (
       throw new Error('OTP email was not accepted')
     }
   } catch {
-    console.error('OTP email delivery failed')
+    console.info('OTP email delivery failed')
   }
 }
 

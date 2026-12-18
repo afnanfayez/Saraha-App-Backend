@@ -288,3 +288,7 @@ export const recordWrongOtpAttempt = async ({
   })
   return { status: Number(result[0]), ttl: Number(result[1]), attempts: Number(result[2]) }
 }
+
+export const decrement = async ({ key }) => {
+  return await redisClient.decr(getKey(key))
+}

@@ -27,9 +27,15 @@ import {
 import { successResponse } from '../../common/utils/response.js'
 import { auth } from '../../common/middleware/authentication.js'
 import { validation } from '../../common/middleware/validator.js'
+import { allowCountries } from '../../common/middleware/geo-block.js'
+import { rateLimit } from '../../common/middleware/rate-limit.js'
 import { tokenTypeEnum } from '../../common/enums/token.enum.js'
 
-export const authController = Router()
+export const authController = Router({
+  caseSensitive: true,
+  strict: true,
+  mergeParams: true
+})
 
 authController.post('/signup', validation(signupSchema), async (req, res) => {
   const user = await signup(req.validated.body)
@@ -119,7 +125,7 @@ authController.post(
   }
 )
 
-authController.post('/login', validation(loginSchema), async (req, res) => {
+authController.post('/login', allowCountries(['EG']), rateLimit({ keyPrefix: 'login-rate-limit', maxRequests: 5, windowSeconds: 60 }), validation(loginSchema), async (req, res) => {
   const tokens = await login(req.validated.body)
 
   return successResponse({
