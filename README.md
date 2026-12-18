@@ -145,3 +145,16 @@ Signup and forgot-password emails use the shared EventEmitter and HTML template.
 ## Tests
 
 Run `npm test` to invoke Node's built-in test runner for both the Lecture 1 and Lecture 2 regression files. File processing is exercised in temporary test directories with local Express test servers; those tests do not contact MongoDB, Redis, or SMTP.
+
+## Deployment (AWS EC2 + Nginx + PM2)
+
+1. `sudo apt update && sudo apt upgrade -y`
+2. Install Node.js (`setup_24.x` from NodeSource) and Git.
+3. `git clone <repo>` then `npm install`.
+4. Create `.env.production` (keys are listed in `.env.example`; never commit real values).
+5. Install PM2 globally: `npm install -g pm2`, then `npm run pm2:prod` (cluster mode, `-i 0`).
+6. Security group: open 80/443 to the internet, 22 only for your own IP.
+7. Install Nginx and set `location /` to `proxy_pass http://localhost:3000;` (with the `Upgrade`/`Connection`/`Host` headers), then `sudo nginx -t && sudo systemctl restart nginx`.
+8. HTTPS without a domain: expose port 3000 with ngrok (`ngrok http 3000`).
+
+`ORIGINS` (comma-separated) controls which browser origins CORS allows.
