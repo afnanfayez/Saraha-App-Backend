@@ -7,6 +7,7 @@
   "scripts": {
     "start:dev": "cross-env NODE_ENV=development node --watch src/main.js",
     "start:prod": "cross-env NODE_ENV=production node src/main.js",
+    "pm2:prod": "cross-env NODE_ENV=production pm2 start ./src/main.js -i 0",
     "test": "node --test"
   },
   "dependencies": {
@@ -17,9 +18,12 @@
     "dotenv": "latest",
     "express": "^5",
     "file-type": "^22.3.0",
+    "geoip-lite": "^2.0.3",
     "google-auth-library": "latest",
+    "helmet": "^9.0.0",
     "jsonwebtoken": "latest",
     "mongoose": "latest",
+    "morgan": "^1.12.1",
     "multer": "^2.5.0",
     "nodemailer": "^10.6.0",
     "redis": "^6.3.1",

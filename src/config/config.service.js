@@ -27,3 +27,8 @@ export const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID ?? '')
   .map((clientId) => clientId.trim())
   .filter(Boolean)
 export const MAX_TRIALS = Number(process.env.MAX_TRIALS) || 5
+
+export const ORIGINS = (process.env.ORIGINS ?? '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean)
