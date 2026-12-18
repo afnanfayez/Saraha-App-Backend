@@ -73,3 +73,13 @@ export const auth = (
 
   next()
 }
+
+export const optionalAuth = (
+  tokenType = tokenTypeEnum.access
+) => (req, res, next) => {
+  if (!req.headers.authorization) {
+    return next()
+  }
+
+  return auth(tokenType)(req, res, next)
+}

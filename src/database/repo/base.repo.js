@@ -88,6 +88,10 @@ const baseRepo = (model) => ({
     return await query.exec()
   },
 
+  countDocuments: async ({ filter = {} } = {}) => {
+    return await model.countDocuments(filter)
+  },
+
   find: async ({
     filter = {},
     projection = {},
